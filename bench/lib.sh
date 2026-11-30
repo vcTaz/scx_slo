@@ -94,9 +94,11 @@ batch_prefix() {
 start_batch() {
     local variant=$1 out=$2 prefix
     [ "$variant" = B0-alone ] && return 0
-    prefix=$(batch_prefix "$variant")
     touch "$out/.batch_start"
     for job in $BATCH; do
+        # Per job: B2's prefix names a systemd scope, and two jobs sharing a
+        # name race, so one of them fails to start.
+        prefix=$(batch_prefix "$variant")
         case $job in
             kbuild)
                 make -C "$KBUILD_DIR" -s clean
