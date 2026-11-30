@@ -18,7 +18,7 @@ command -v memcached >/dev/null && ok "memcached installed" || bad "memcached mi
 [ -f "$FFMPEG_INPUT" ] && ok "ffmpeg batch input present" || bad "missing $FFMPEG_INPUT"
 ssh -o BatchMode=yes -o ConnectTimeout=5 "$CLIENT_IP" true 2>/dev/null \
     && ok "passwordless ssh to client $CLIENT_IP" \
-    || bad "cannot ssh to $CLIENT_IP without a password (log in with 'ssh -A' so your agent is forwarded)"
+    || bad "cannot ssh to $CLIENT_IP without a password (give the server its own key: see docs/CLOUDLAB.md step 2)"
 ssh -o BatchMode=yes "$CLIENT_IP" 'command -v memtier_benchmark' >/dev/null \
     && ok "memtier_benchmark on client" || bad "memtier_benchmark missing on client: run setup-client.sh there"
 source "$REPO/bench/config.sh"

@@ -59,11 +59,17 @@ variant, so all of them get the same per-tick latency record (`probe.csv`).
 
 ## 2. Get the code onto both nodes
 
-Log in **with agent forwarding**, so the server can ssh to the client:
+The server drives the client over ssh for the whole run, so give it its own
+key. Agent forwarding (`ssh -A`) is not enough: the bench scripts lose it as
+soon as you detach tmux and close your laptop. Once, from your laptop:
 
 ```sh
-ssh -A <you>@<server-hostname>    # hostnames are on the experiment's List View
+ssh <you>@<server-hostname> "ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 <<<n >/dev/null; cat ~/.ssh/id_ed25519.pub" \
+  | ssh <you>@<client-hostname> 'cat >> ~/.ssh/authorized_keys'
+ssh <you>@<server-hostname> 'ssh -o StrictHostKeyChecking=accept-new 10.10.1.2 true && echo ok'
 ```
+
+Hostnames are on the experiment's List View.
 
 On **both** nodes, at the **same path** (the server starts the probe at
 `~/scx_slo/target/release/slo-probe` on the client):
@@ -85,7 +91,7 @@ ssh <you>@<client-hostname>
 ```sh
 ~/scx_slo/infra/cloudlab/setup-server.sh   # installs a sched_ext kernel, then says to reboot
 sudo reboot
-# log back in with ssh -A
+# log back in
 ~/scx_slo/infra/cloudlab/setup-server.sh   # builds scx_rustland, scx_slo, ext_exec; fetches batch inputs
 ~/scx_slo/infra/cloudlab/check.sh          # every line must say ok
 ```
@@ -203,7 +209,7 @@ output every tick).
 
 | Symptom | Fix |
 | --- | --- |
-| `check.sh`: cannot ssh to client | Log in again with `ssh -A`; check that `ssh 10.10.1.2 true` works |
+| `check.sh`: cannot ssh to client | Redo the key step in section 2; on the server, `ssh -o BatchMode=yes 10.10.1.2 true` must work |
 | sched_ext state stays `enabled` after a crash | `sudo pkill -INT scx_slo scx_rustland`; the kernel also unloads a stalled scheduler by itself |
 | `ext_exec: Invalid argument` | Kernel without sched_ext; check `uname -r` and `/sys/kernel/sched_ext` |
 | Batch numbers are 0 | Look at `kbuild.log` / `ffmpeg.log` in the run folder |
