@@ -16,9 +16,23 @@ wait_sched_state() {   # wait_sched_state enabled|disabled
     die "sched_ext state is '$(sched_state)', expected '$1'"
 }
 
-start_memcached() {
+# kill_matching SIGNAL PATH: kill every process whose command line contains
+# PATH. The bracket keeps the pattern from matching sudo's and pkill's own
+# command lines; without it, sudo kills itself and leaves the terminal raw.
+kill_matching() {
+    sudo pkill "-$1" -f "[${2:0:1}]${2:1}" 2>/dev/null || true
+}
+
+# Wait up to 5 s for every memcached to exit, then force it.
+reap_memcached() {
     pkill -x memcached 2>/dev/null || true
-    sleep 0.5
+    for _ in $(seq 50); do pgrep -x memcached >/dev/null || return 0; sleep 0.1; done
+    pkill -KILL -x memcached 2>/dev/null || true
+    sleep 0.2
+}
+
+start_memcached() {
+    reap_memcached
     memcached -p "$MC_PORT" -l "$SERVER_IP" -t "$MC_THREADS" -m "$MC_MEMORY_MB" -c 8192 -U 0 &
     MC_PID=$!
     sleep 1
@@ -31,7 +45,7 @@ start_memcached() {
 }
 
 stop_memcached() {
-    [ -n "$MC_PID" ] && kill "$MC_PID" 2>/dev/null || true
+    reap_memcached
     MC_PID=""
 }
 
@@ -107,8 +121,8 @@ stop_batch() {
     done
     sudo systemctl stop 'scxslo-batch-*.scope' 2>/dev/null || true
     sleep 1
-    sudo pkill -KILL -f "$KBUILD_DIR" 2>/dev/null || true
-    sudo pkill -KILL -f "$FFMPEG_INPUT" 2>/dev/null || true
+    kill_matching KILL "$KBUILD_DIR"
+    kill_matching KILL "$FFMPEG_INPUT"
     BATCH_PIDS=()
     if [ -f "$out/.batch_start" ]; then
         # Batch throughput during the measured interval only (from

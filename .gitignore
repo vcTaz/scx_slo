@@ -3,3 +3,4 @@
 /.venv
 __pycache__/
 /.mplconfig
+/tools/ext_exec
