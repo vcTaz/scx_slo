@@ -32,7 +32,7 @@ SLO_US="${SLO_US:-$(cat "$REPO/results/slo_us.txt" 2>/dev/null || echo 500)}"
 PROBE_PORT="${PROBE_PORT:-7777}"         # UDP port scx_slo listens on
 PROBE_RATE="${PROBE_RATE:-4000}"         # probe GETs per second (all variants)
 PROBE_BIN="${PROBE_BIN:-$REPO/target/release/slo-probe}"   # same path on the client
-SLO_SETTLE="${SLO_SETTLE:-15}"           # extra settle for T-slo: it starts at k_min
+SLO_SETTLE="${SLO_SETTLE:-20}"           # extra settle for T-slo: ramp from k_min is ~0.3 s per CPU + 3 s of slice
 SCHED_EXTRA="${SCHED_EXTRA:-}"           # extra scx_slo flags for T-slo, e.g. "--cut-factor 0.7"
 
 # Variants (docs/TAXONOMY.md section 4)

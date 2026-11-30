@@ -43,7 +43,8 @@ on a fixed schedule and measures each from its scheduled send time. Every
 scx_slo runs the controller (`crates/slo-ctrl`) once per report and applies
 the new CPU set and slice to every batch task it dispatches afterwards. It
 starts at 1 CPU and the shortest slice and earns capacity back, so `T-slo`
-runs get `SLO_SETTLE` (15 s) of extra settling. The probe runs for every
+runs get `SLO_SETTLE` (20 s) of extra settling: the ramp from one CPU takes about
+0.3 s per CPU plus 3 s to grow the slice. The probe runs for every
 variant, so all of them get the same per-tick latency record (`probe.csv`).
 
 ## 1. Start an experiment
@@ -211,4 +212,5 @@ output every tick).
 | `slo-probe exited at once` | `cat /tmp/probe.err` on the client; check `PROBE_BIN` points at the built binary |
 | `T-slo`: `ctrl.csv` has only a header | Reports are not arriving: `sudo ss -ulpn \| grep 7777` on the server; `sudo tcpdump -ni any udp port 7777` while a run is going |
 | `T-slo`: k never rises above 1 | p99 never drops below `low_frac` × SLO, or too few samples: check `p99_long_us` in `ctrl.csv`; raise the SLO or `--low-frac` |
+| Is it the probe or the scheduler? | Run the controller alone, without sched_ext: `cargo run --release -p slo-ctrl --example listen -- --slo-us 300 --cpus $(nproc) --listen 10.10.1.1:7778 --log /tmp/ctrl.csv` and point a probe at port 7778 |
 | scx_slo fails to build | Fix the error, and run `scheduler/typecheck/typecheck.sh` on your laptop before pushing |
