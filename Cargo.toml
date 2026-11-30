@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/slo-ctrl", "crates/slo-sim"]
+members = ["crates/slo-ctrl", "crates/slo-probe", "crates/slo-sim"]
 exclude = ["scheduler"]
 
 [workspace.package]

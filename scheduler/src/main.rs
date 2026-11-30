@@ -3,14 +3,19 @@
 // scx_slo: user-space sched_ext scheduler built on scx_rustland_core.
 // Derived from scx_rlfifo (sched-ext/scx v1.1.4, Andrea Righi).
 //
-// This version provides the baseline modes the experiments need now:
+// Modes:
 //
 //   scx_slo                      B4-partial: SCHED_EXT tasks only, any CPU
 //   scx_slo --cpus 12-19         B5-fixedk:  SCHED_EXT tasks only, confined to 8 CPUs
+//   scx_slo --slo-us 300         T-slo:      the controller (crates/slo-ctrl) picks
+//                                            how many of --cpus batch tasks get, and
+//                                            their slice, from probe reports
 //   scx_slo --full               every task (not used by the experiments)
 //
-// The adaptive controller (crates/slo-ctrl) plugs in at `pick_cpu` and
-// `slice_ns` in W5, once the latency probe exists.
+// In T-slo mode, slo-probe on the client sends one latency histogram per
+// tick over UDP (--listen). Each report advances the controller one step;
+// the new CPU set and slice apply to every task dispatched afterwards. With
+// no reports, nothing changes. --ctrl-log records every tick.
 //
 // Prints one CSV line of dispatch statistics per second on stdout. Watch
 // `congested`: tasks that overflow the user-space queue go to the shared
@@ -24,6 +29,7 @@ pub mod bpf_intf;
 mod bpf;
 
 use std::mem::MaybeUninit;
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -32,9 +38,10 @@ use clap::Parser;
 use libbpf_rs::OpenObject;
 use scx_utils::UserExitInfo;
 use scx_utils::libbpf_clap_opts::LibbpfOpts;
+use slo_ctrl::{Config as CtrlConfig, Driver, Receiver};
 
 #[derive(Parser, Debug, Clone)]
-#[command(version, about = "scx_slo: SLO-aware sched_ext scheduler (baseline modes)")]
+#[command(version, about = "scx_slo: SLO-aware sched_ext scheduler")]
 struct Opts {
     /// Schedule every task. Default is partial mode: only tasks whose policy
     /// is SCHED_EXT (start them with tools/ext_exec); the rest stay on EEVDF.
@@ -55,10 +62,100 @@ struct Opts {
     /// together with --cpus.
     #[arg(long)]
     builtin_idle: bool,
+
+    /// Enable the SLO controller with this p99 target, in microseconds.
+    /// Batch tasks start on --k-min of --cpus at the shortest slice and earn
+    /// CPUs back while the probe's p99 stays low. --slice-us is ignored.
+    #[arg(long)]
+    slo_us: Option<u64>,
+
+    /// UDP address to receive slo-probe reports on (T-slo mode).
+    #[arg(long, default_value = "0.0.0.0:7777")]
+    listen: String,
+
+    /// Write one CSV line per controller tick here (T-slo mode).
+    #[arg(long)]
+    ctrl_log: Option<PathBuf>,
+
+    /// Restrict when short-window p99 exceeds this fraction of the SLO.
+    #[arg(long, default_value_t = 0.9)]
+    high_frac: f64,
+
+    /// Give CPU back only while long-window p99 is below this fraction.
+    #[arg(long, default_value_t = 0.7)]
+    low_frac: f64,
+
+    /// Each cut multiplies CPUs and slice by this.
+    #[arg(long, default_value_t = 0.5)]
+    cut_factor: f64,
+
+    /// Fewest CPUs batch tasks are ever confined to.
+    #[arg(long, default_value_t = 1)]
+    k_min: u32,
+
+    #[arg(long, default_value_t = 500)]
+    slice_min_us: u64,
+
+    #[arg(long, default_value_t = 20_000)]
+    slice_max_us: u64,
+
+    /// Ticks after a cut during which nothing is given back.
+    #[arg(long, default_value_t = 5)]
+    hold_ticks: u32,
+
+    /// Calm ticks per recovery step.
+    #[arg(long, default_value_t = 3)]
+    recover_every_ticks: u32,
+
+    /// Short and long p99 windows, in ticks.
+    #[arg(long, default_value_t = 3)]
+    short_ticks: usize,
+
+    #[arg(long, default_value_t = 20)]
+    long_ticks: usize,
+
+    /// A window with fewer requests than this reports no p99.
+    #[arg(long, default_value_t = 100)]
+    min_samples: u64,
+}
+
+impl Opts {
+    /// The controller and its socket, for T-slo mode.
+    fn receiver(&self, pool: &[i32]) -> Result<Option<Receiver>> {
+        let Some(slo_us) = self.slo_us else {
+            return Ok(None);
+        };
+        let mut cfg = CtrlConfig::with_k_max(pool.len() as u32);
+        cfg.slo_ns = slo_us * 1000;
+        cfg.high_frac = self.high_frac;
+        cfg.low_frac = self.low_frac;
+        cfg.cut_factor = self.cut_factor;
+        cfg.k_min = self.k_min.min(pool.len() as u32);
+        cfg.slice_min_ns = self.slice_min_us * 1000;
+        cfg.slice_max_ns = self.slice_max_us * 1000;
+        cfg.hold_ticks = self.hold_ticks;
+        cfg.recover_every_ticks = self.recover_every_ticks;
+        if self.short_ticks == 0 || self.short_ticks > self.long_ticks {
+            bail!("need 1 <= --short-ticks <= --long-ticks");
+        }
+        let driver = Driver::new(cfg, self.short_ticks, self.long_ticks, self.min_samples)
+            .map_err(|e| anyhow::anyhow!("invalid controller settings: {e:?}"))?;
+        let rx = Receiver::bind(
+            &self.listen,
+            driver,
+            pool.to_vec(),
+            self.ctrl_log.as_deref(),
+        )
+        .with_context(|| format!("listening for probe reports on {}", self.listen))?;
+        Ok(Some(rx))
+    }
 }
 
 struct Scheduler<'a> {
     bpf: BpfScheduler<'a>,
+    nr_cpus: usize,
+    /// T-slo mode: probe reports in, CPU set and slice out.
+    ctrl: Option<&'a mut Receiver>,
     /// allowed[cpu] is true if sched_ext tasks may run there.
     allowed: Vec<bool>,
     allowed_list: Vec<i32>,
@@ -68,7 +165,13 @@ struct Scheduler<'a> {
 }
 
 impl<'a> Scheduler<'a> {
-    fn init(opts: &Opts, cpus: &[i32], nr_cpus: usize, open_object: &'a mut MaybeUninit<OpenObject>) -> Result<Self> {
+    fn init(
+        opts: &Opts,
+        cpus: &[i32],
+        nr_cpus: usize,
+        ctrl: Option<&'a mut Receiver>,
+        open_object: &'a mut MaybeUninit<OpenObject>,
+    ) -> Result<Self> {
         let slice_ns = opts.slice_us * 1000;
         let bpf = BpfScheduler::init(
             open_object,
@@ -81,18 +184,54 @@ impl<'a> Scheduler<'a> {
             slice_ns,          // default slice for tasks the BPF side dispatches itself
             "slo",
         )?;
-        let mut allowed = vec![false; nr_cpus];
-        for &c in cpus {
-            allowed[c as usize] = true;
-        }
-        Ok(Self {
+        let mut sched = Self {
             bpf,
-            confined: cpus.len() < nr_cpus,
-            allowed,
-            allowed_list: cpus.to_vec(),
+            nr_cpus,
+            ctrl,
+            confined: false,
+            allowed: Vec::new(),
+            allowed_list: Vec::new(),
             next_rr: 0,
             slice_ns,
-        })
+        };
+        let levers = sched.ctrl.as_ref().map(|c| {
+            let (set, slice) = c.levers();
+            (set.to_vec(), slice)
+        });
+        match levers {
+            Some((set, slice)) => sched.set_levers(&set, slice),
+            None => sched.set_levers(cpus, slice_ns),
+        }
+        Ok(sched)
+    }
+
+    /// Confine future dispatches to `cpus` with time slice `slice_ns`.
+    /// Tasks already running finish their current slice where they are.
+    fn set_levers(&mut self, cpus: &[i32], slice_ns: u64) {
+        self.allowed.clear();
+        self.allowed.resize(self.nr_cpus, false);
+        for &c in cpus {
+            self.allowed[c as usize] = true;
+        }
+        self.allowed_list.clear();
+        self.allowed_list.extend_from_slice(cpus);
+        self.confined = cpus.len() < self.nr_cpus;
+        self.next_rr = 0;
+        self.slice_ns = slice_ns;
+    }
+
+    /// T-slo: apply any probe reports that arrived since the last call.
+    fn poll_ctrl(&mut self) {
+        let Some(ctrl) = self.ctrl.as_mut() else {
+            return;
+        };
+        if !ctrl.poll() {
+            return;
+        }
+        let (set, slice) = ctrl.levers();
+        // Copy out to end the borrow of ctrl; at most nr_cpus entries.
+        let set = set.to_vec();
+        self.set_levers(&set, slice);
     }
 
     fn is_allowed(&self, cpu: i32) -> bool {
@@ -131,23 +270,43 @@ impl<'a> Scheduler<'a> {
     }
 
     fn print_stats(&mut self) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        // Each counter accessor borrows self.bpf mutably: read them one at a time.
+        let b = &mut self.bpf;
+        let counters = [
+            *b.nr_user_dispatches_mut(),
+            *b.nr_kernel_dispatches_mut(),
+            *b.nr_cancel_dispatches_mut(),
+            *b.nr_bounce_dispatches_mut(),
+            *b.nr_failed_dispatches_mut(),
+            *b.nr_sched_congested_mut(),
+            *b.nr_queued_mut(),
+            *b.nr_scheduled_mut(),
+        ];
+        let [
+            user,
+            kernel,
+            cancel,
+            bounce,
+            failed,
+            congested,
+            queued,
+            scheduled,
+        ] = counters;
         println!(
-            "{now:.3},{},{},{},{},{},{},{},{}",
-            *self.bpf.nr_user_dispatches_mut(),
-            *self.bpf.nr_kernel_dispatches_mut(),
-            *self.bpf.nr_cancel_dispatches_mut(),
-            *self.bpf.nr_bounce_dispatches_mut(),
-            *self.bpf.nr_failed_dispatches_mut(),
-            *self.bpf.nr_sched_congested_mut(),
-            *self.bpf.nr_queued_mut(),
-            *self.bpf.nr_scheduled_mut(),
+            "{now:.3},{user},{kernel},{cancel},{bounce},{failed},{congested},{queued},{scheduled},{},{}",
+            self.allowed_list.len(),
+            self.slice_ns / 1000,
         );
     }
 
     fn run(&mut self) -> Result<UserExitInfo> {
         let mut last = Instant::now();
         while !self.bpf.exited() {
+            self.poll_ctrl();
             self.dispatch_tasks();
             if last.elapsed().as_secs() >= 1 {
                 self.print_stats();
@@ -165,7 +324,9 @@ fn parse_cpu_list(s: &str, nr_cpus: usize) -> Result<Vec<i32>> {
         let (lo, hi) = match part.split_once('-') {
             Some((a, b)) => (a.trim().parse::<usize>()?, b.trim().parse::<usize>()?),
             None => {
-                let c = part.parse::<usize>().with_context(|| format!("bad CPU '{part}'"))?;
+                let c = part
+                    .parse::<usize>()
+                    .with_context(|| format!("bad CPU '{part}'"))?;
                 (c, c)
             }
         };
@@ -184,8 +345,10 @@ fn parse_cpu_list(s: &str, nr_cpus: usize) -> Result<Vec<i32>> {
 
 fn main() -> Result<()> {
     let opts = Opts::parse();
-    if opts.builtin_idle && opts.cpus.is_some() {
-        bail!("--builtin-idle lets tasks escape --cpus; use one or the other");
+    if opts.builtin_idle && (opts.cpus.is_some() || opts.slo_us.is_some()) {
+        bail!(
+            "--builtin-idle lets tasks escape the CPU limit; it cannot be combined with --cpus or --slo-us"
+        );
     }
     if opts.slice_us == 0 {
         bail!("--slice-us must be positive");
@@ -196,20 +359,31 @@ fn main() -> Result<()> {
         None => (0..nr_cpus as i32).collect(),
     };
 
+    // Bind the probe socket and open the log before init() (R-seccomp).
+    let mut ctrl = opts.receiver(&cpus)?;
+
     println!(
-        "# scx_slo mode={} cpus={} slice_us={} builtin_idle={}",
+        "# scx_slo mode={} cpus={} slice_us={} builtin_idle={} slo_us={} listen={}",
         if opts.full { "full" } else { "partial" },
         opts.cpus.as_deref().unwrap_or("all"),
         opts.slice_us,
-        opts.builtin_idle
+        opts.builtin_idle,
+        opts.slo_us.map_or("off".to_string(), |v| v.to_string()),
+        if ctrl.is_some() {
+            opts.listen.as_str()
+        } else {
+            "-"
+        },
     );
-    println!("unix_s,user_dispatches,kernel_dispatches,cancel,bounce,failed,congested,queued,scheduled");
+    println!(
+        "unix_s,user_dispatches,kernel_dispatches,cancel,bounce,failed,congested,queued,scheduled,cpus,slice_us"
+    );
 
     // Everything above runs before init(): init() locks memory and installs
     // a seccomp filter that blocks new mmaps (TAXONOMY R-seccomp).
     let mut open_object = MaybeUninit::uninit();
     loop {
-        let mut sched = Scheduler::init(&opts, &cpus, nr_cpus, &mut open_object)?;
+        let mut sched = Scheduler::init(&opts, &cpus, nr_cpus, ctrl.as_mut(), &mut open_object)?;
         if !sched.run()?.should_restart() {
             break;
         }

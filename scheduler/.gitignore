@@ -3,3 +3,4 @@
 /src/bpf.rs
 /intf.h
 /main.bpf.c
+/typecheck/build

@@ -24,4 +24,16 @@ done
 echo "$max" >"$REPO/results/peak_qps.txt"
 python3 "$REPO/analysis/parse_runs.py" "$REPO/results/peak"
 log "Saved peak $max ops/s to results/peak_qps.txt."
-log "Pick the SLO from the table above (e.g. the p99 at the knee), and set it in crates/slo-ctrl (PLACEHOLDER_SLO_NS)."
+
+# Default SLO: memcached's own p99 at 80% of peak, i.e. what it achieves
+# alone near its knee. T-slo must hold co-located latency to that.
+# Override: echo 250 > results/slo_us.txt (or SLO_US=250 for one run).
+if [ ! -f "$REPO/results/slo_us.txt" ]; then
+    slo=$(cd "$REPO/analysis" && python3 -c "
+import sys; from pathlib import Path; from parse_runs import parse_run
+print(round(parse_run(Path(sys.argv[1]))['p99_us']))" "$REPO/results/peak/B0-alone/qps$(( max * 80 / 100 ))/rep1")
+    echo "$slo" >"$REPO/results/slo_us.txt"
+    log "SLO set to ${slo} us (B0-alone p99 at 80% of peak) in results/slo_us.txt. Edit that file to change it."
+else
+    log "Keeping the SLO in results/slo_us.txt: $(cat "$REPO/results/slo_us.txt") us."
+fi

@@ -1,20 +1,29 @@
 # Running the experiments on CloudLab
 
-From an empty CloudLab account to the W1 check (TAXONOMY `R-class`) and the
-baseline sweep. Expect about 1.5 hours to the first results, mostly builds and
-one reboot.
+From an empty CloudLab account to measured baselines, the adaptive scheduler
+(`T-slo`), a load sweep and a burst test. Expect about 1.5 hours to the first
+results, mostly builds and one reboot.
 
 > **Not yet run on CloudLab.** The scripts were written against the
-> sched-ext/scx v1.1.4 and memtier_benchmark 2.5.2 sources. They pass
-> shellcheck, and the parser was tested on sample output, but the first real
-> run will probably need small fixes. Note what breaks and fix it in the repo.
+> sched-ext/scx v1.1.4 and memtier_benchmark 2.5.2 sources and pass
+> shellcheck. The controller, probe and parser are unit-tested, and the
+> scheduler's Rust type-checks against stubs of the v1.1.4 bindings
+> (`scheduler/typecheck/typecheck.sh`), but scx_slo has never been compiled
+> with its BPF part or loaded. The first real run will probably need small
+> fixes. Note what breaks and fix it in the repo.
+
+## Short on time?
+
+The minimum session for the presentation, about 2.5 hours after the
+experiment is ready: steps 1–6 (setup, peak, W1 check with `T-slo`), the
+short sweep and one burst run in step 7, then step 8.
 
 ## What runs where
 
 | Node | LAN IP | Runs |
 | --- | --- | --- |
 | `server` | 10.10.1.1 | memcached, batch jobs (kernel build + ffmpeg), sched_ext schedulers, all `bench/` scripts |
-| `client` | 10.10.1.2 | memtier_benchmark, driven from the server over ssh |
+| `client` | 10.10.1.2 | memtier_benchmark and `slo-probe`, driven from the server over ssh |
 
 | Variant | Batch jobs run as | Scheduler loaded |
 | --- | --- | --- |
@@ -24,8 +33,18 @@ one reboot.
 | `B3-rustland` | normal tasks | stock `scx_rustland` (schedules everything, memcached included) |
 | `B4-partial` | SCHED_EXT via `tools/ext_exec` | `scx_slo` partial mode, all CPUs |
 | `B5-fixedk` | SCHED_EXT via `tools/ext_exec` | `scx_slo --cpus` = top `BATCH_K` CPUs |
+| `T-slo` | SCHED_EXT via `tools/ext_exec` | `scx_slo --slo-us $SLO_US`: the controller picks how many CPUs (top `k` of all) and what slice batch tasks get |
 
 `BATCH_K` defaults to half the CPUs (`bench/config.sh`).
+
+How `T-slo` works: `slo-probe` on the client sends 4000 GETs/s to memcached
+on a fixed schedule and measures each from its scheduled send time. Every
+100 ms it sends that tick's latency histogram to scx_slo over UDP port 7777.
+scx_slo runs the controller (`crates/slo-ctrl`) once per report and applies
+the new CPU set and slice to every batch task it dispatches afterwards. It
+starts at 1 CPU and the shortest slice and earns capacity back, so `T-slo`
+runs get `SLO_SETTLE` (15 s) of extra settling. The probe runs for every
+variant, so all of them get the same per-tick latency record (`probe.csv`).
 
 ## 1. Start an experiment
 
@@ -45,14 +64,15 @@ Log in **with agent forwarding**, so the server can ssh to the client:
 ssh -A <you>@<server-hostname>    # hostnames are on the experiment's List View
 ```
 
-On **both** nodes:
+On **both** nodes, at the **same path** (the server starts the probe at
+`~/scx_slo/target/release/slo-probe` on the client):
 
 ```sh
 git clone https://github.com/vcTaz/scx_slo ~/scx_slo
 # private repo or unpushed changes: rsync -a ./ <you>@<node>:~/scx_slo/ from your laptop
 ```
 
-## 3. Set up the client (about 5 min)
+## 3. Set up the client (about 10 min: memtier_benchmark, Rust, slo-probe)
 
 ```sh
 ssh <you>@<client-hostname>
@@ -85,15 +105,16 @@ cd ~/scx_slo && bench/peak.sh
 ```
 
 This measures memcached's maximum throughput alone, then p99 at 20–90% of it.
-It saves the peak to `results/peak_qps.txt`. Pick the SLO from the table,
-for example the p99 at the knee of the curve, and put it in
-`crates/slo-ctrl/src/controller.rs` (`PLACEHOLDER_SLO_NS`) and
-`analysis/plot_sim.py --slo-us`.
+It saves the peak to `results/peak_qps.txt` and sets the SLO in
+`results/slo_us.txt` to memcached's own p99 at 80% of peak: what it achieves
+alone near its knee. To choose another value, edit that file (or set
+`SLO_US=` for one run). Re-run the simulator with it if you want matching
+simulated figures: `analysis/plot_sim.py --slo-us`.
 
-## 6. The W1 check (about 6 min): for the midterm report
+## 6. The W1 check (about 8 min)
 
 ```sh
-bench/w1_check.sh          # B0, B1, B4, B5 at 50% of peak
+bench/w1_check.sh          # B0, B1, B4, B5, T-slo at 50% of peak
 ```
 
 How to read it (TAXONOMY `R-class`):
@@ -105,18 +126,45 @@ How to read it (TAXONOMY `R-class`):
 - **B5 vs B4:** what a static core split buys without feedback.
 - **`sched_congested` above 0 for B5:** tasks escaped `--cpus` through the
   shared DSQ (`R-overflow`). Report it.
+- **T-slo:** `slo_ok_pct` (share of 100 ms ticks within the SLO) should be
+  near 100, with batch output well above `B2-cgroup`'s. `ctrl_mean_k` and
+  `ctrl_k_changes_min` show what the controller did. If `ctrl.csv` is empty,
+  the reports did not arrive (see Troubleshooting).
 
-## 7. Sweeps
+## 7. Sweeps and the burst test
+
+Run these under tmux so they survive a dropped ssh (`tmux new -s exp`).
 
 ```sh
-# Midterm-sized (about 40 min): 4 variants × 3 loads × 2 reps
-VARIANTS="B1-eevdf B2-cgroup B4-partial B5-fixedk" LOADS="30 50 70" REPS=2 bench/sweep.sh
+# Short sweep (about 35 min): 4 variants × 3 loads × 2 reps
+VARIANTS="B1-eevdf B2-cgroup B5-fixedk T-slo" LOADS="30 50 70" REPS=2 bench/sweep.sh
 
-# Full E-sweep (about 4.5 h; run it under tmux so it survives a dropped ssh)
-tmux new -s sweep 'bench/sweep.sh'
+# Burst (about 7 min): 30% -> 85% -> 30% of peak for 30/40/30 s
+bench/burst.sh                                   # B1-eevdf, B2-cgroup, T-slo
+
+# Full E-sweep (about 5 h): all 7 variants, 10–90%, 5 reps
+bench/sweep.sh
 ```
 
-`sweep.sh` skips runs that already have results, so re-running it resumes.
+`sweep.sh` and `burst.sh` skip runs that already have results, so re-running
+resumes.
+
+### Tuning T-slo without rebuilding
+
+Every controller setting is a scx_slo flag; pass them with `SCHED_EXTRA`.
+Use a separate `EXP` per setting so results don't mix. The simulator's
+findings (docs/SIMULATION.md) suggest what to try:
+
+```sh
+# Over-cutting at high load: gentler cuts
+SCHED_EXTRA="--cut-factor 0.7" EXP=tune-cut VARIANTS=T-slo LOADS="50 70 90" REPS=1 bench/sweep.sh
+# Slow recovery at moderate load: narrower hysteresis band
+SCHED_EXTRA="--low-frac 0.8" EXP=tune-band VARIANTS=T-slo LOADS="40 60" REPS=1 bench/sweep.sh
+```
+
+Other flags: `--high-frac`, `--k-min`, `--slice-min-us`, `--slice-max-us`,
+`--hold-ticks`, `--recover-every-ticks`, `--short-ticks`, `--long-ticks`,
+`--min-samples` (see `scx_slo --help`).
 
 ## 8. Bring results home
 
@@ -125,7 +173,15 @@ From your laptop:
 ```sh
 rsync -a <you>@<server-hostname>:scx_slo/results/ ./results/
 python3 analysis/parse_runs.py results/w1
+.venv/bin/python analysis/plot_runs.py sweep results/sweep   # results/sweep/plots/sweep.{png,pdf}
+.venv/bin/python analysis/plot_runs.py burst results/burst   # plots + burst_summary_rep1.csv
 ```
+
+The sweep figure shows memtier p99, time within the SLO, and batch output
+relative to EEVDF at the same load. The burst figure shows per-tick p99 for
+each variant and, for `T-slo`, the controller's CPUs and slice over time; the
+summary gives ticks over the SLO during the burst and the time until p99 is
+back under it (the reaction time, `E-react`).
 
 ## One run by hand
 
@@ -135,9 +191,12 @@ DURATION=20 BATCH=kbuild BATCH_K=4 bench/run.sh B5-fixedk 60000 1 adhoc
 ```
 
 Each run folder (`results/EXP/VARIANT/qpsN/repR/`) holds `meta.json`,
-`memtier.json`/`memtier.txt` (latency, throughput), `batch.json` (object files
-compiled, frames encoded), `mpstat.txt` (CPU use), and for scheduler variants
-`sched.csv` (dispatch statistics per second) and `sched.err`.
+`memtier.json`/`memtier.txt` (latency, throughput), `probe.csv` (probe p50,
+p99, p99.9 per 100 ms tick), `batch.json` (object files compiled and frames
+encoded during the measured interval), `mpstat.txt` (CPU use), for scheduler
+variants `sched.csv` (dispatch statistics, CPU count and slice per second)
+and `sched.err`, and for `T-slo` `ctrl.csv` (the controller's input and
+output every tick).
 
 ## Troubleshooting
 
@@ -149,3 +208,7 @@ compiled, frames encoded), `mpstat.txt` (CPU use), and for scheduler variants
 | Batch numbers are 0 | Look at `kbuild.log` / `ffmpeg.log` in the run folder |
 | `B5-fixedk` p99 looks like `B1` | Check `sched_congested` in `sched.csv`: overflowing tasks run on any CPU |
 | `memtier.json` missing | Look at `memtier.txt`; the client may not reach `10.10.1.1:11211` |
+| `slo-probe exited at once` | `cat /tmp/probe.err` on the client; check `PROBE_BIN` points at the built binary |
+| `T-slo`: `ctrl.csv` has only a header | Reports are not arriving: `sudo ss -ulpn \| grep 7777` on the server; `sudo tcpdump -ni any udp port 7777` while a run is going |
+| `T-slo`: k never rises above 1 | p99 never drops below `low_frac` × SLO, or too few samples: check `p99_long_us` in `ctrl.csv`; raise the SLO or `--low-frac` |
+| scx_slo fails to build | Fix the error, and run `scheduler/typecheck/typecheck.sh` on your laptop before pushing |

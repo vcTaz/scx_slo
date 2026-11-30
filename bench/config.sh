@@ -26,5 +26,14 @@ BATCH_JOBS="${BATCH_JOBS:-$(nproc)}"     # make -j
 BATCH_K="${BATCH_K:-$(( $(nproc) / 2 ))}"
 batch_cpuset() { local n; n=$(nproc); echo "$(( n - BATCH_K ))-$(( n - 1 ))"; }
 
+# T-slo: the controller in scx_slo, fed by slo-probe on the client.
+# The SLO comes from results/slo_us.txt (written by bench/peak.sh) unless set.
+SLO_US="${SLO_US:-$(cat "$REPO/results/slo_us.txt" 2>/dev/null || echo 500)}"
+PROBE_PORT="${PROBE_PORT:-7777}"         # UDP port scx_slo listens on
+PROBE_RATE="${PROBE_RATE:-4000}"         # probe GETs per second (all variants)
+PROBE_BIN="${PROBE_BIN:-$REPO/target/release/slo-probe}"   # same path on the client
+SLO_SETTLE="${SLO_SETTLE:-15}"           # extra settle for T-slo: it starts at k_min
+SCHED_EXTRA="${SCHED_EXTRA:-}"           # extra scx_slo flags for T-slo, e.g. "--cut-factor 0.7"
+
 # Variants (docs/TAXONOMY.md section 4)
-ALL_VARIANTS="B0-alone B1-eevdf B2-cgroup B3-rustland B4-partial B5-fixedk"
+ALL_VARIANTS="B0-alone B1-eevdf B2-cgroup B3-rustland B4-partial B5-fixedk T-slo"

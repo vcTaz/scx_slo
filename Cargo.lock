@@ -7,6 +7,13 @@ name = "slo-ctrl"
 version = "0.1.0"
 
 [[package]]
+name = "slo-probe"
+version = "0.1.0"
+dependencies = [
+ "slo-ctrl",
+]
+
+[[package]]
 name = "slo-sim"
 version = "0.1.0"
 dependencies = [

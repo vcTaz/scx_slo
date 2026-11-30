@@ -56,7 +56,7 @@ if [ ! -x "$RUSTLAND_BIN" ]; then
     (cd "$SCX_DIR" && cargo build --release -p scx_rustland)
 fi
 
-# ---- 5. Our scheduler (baselines B4-partial, B5-fixedk) ------------------
+# ---- 5. Our scheduler (B4-partial, B5-fixedk, T-slo) ----------------------
 log "Building scx_slo."
 (cd "$REPO/scheduler" && cargo build --release)
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Set up the client node: memtier_benchmark built from a pinned release.
+# Set up the client node: memtier_benchmark built from a pinned release, and
+# slo-probe (crates/slo-probe), the latency probe that feeds scx_slo.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
@@ -17,6 +18,14 @@ if ! command -v memtier_benchmark >/dev/null || ! memtier_benchmark --version | 
     (cd "$WORK/memtier" && autoreconf -ivf >/dev/null && ./configure -q && make -s -j"$(nproc)" && sudo make -s install)
 fi
 log "$(memtier_benchmark --version | head -1)"
+
+if ! command -v cargo >/dev/null; then
+    log "Installing Rust."
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+fi
+log "Building slo-probe."
+(cd "$REPO" && cargo build --release -p slo-probe)
+log "$REPO/target/release/slo-probe built (bench/config.sh expects this path; clone the repo to the same place on both nodes)."
 
 if ping -c1 -W2 "$SERVER_IP" >/dev/null; then
     log "Server $SERVER_IP reachable."

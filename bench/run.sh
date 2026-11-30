@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One run point: bench/run.sh VARIANT QPS REP [EXPERIMENT]
 #
-#   VARIANT     B0-alone | B1-eevdf | B2-cgroup | B3-rustland | B4-partial | B5-fixedk
+#   VARIANT     B0-alone | B1-eevdf | B2-cgroup | B3-rustland | B4-partial | B5-fixedk | T-slo
 #   QPS         total memcached requests/s offered by the client (0 = unlimited)
 #   REP         repetition number
 #   EXPERIMENT  results subfolder (default: adhoc)
@@ -21,28 +21,17 @@ OUT="$REPO/results/$exp/$variant/qps$qps/rep$rep"
 rm -rf "$OUT" && mkdir -p "$OUT"
 trap cleanup_all EXIT
 
-cat >"$OUT/meta.json" <<EOF
-{"variant": "$variant", "qps": $qps, "rep": $rep, "experiment": "$exp",
- "duration_s": $DURATION, "batch": "$BATCH", "batch_jobs": $BATCH_JOBS,
- "batch_cpus": "$( [[ $variant == B2-cgroup || $variant == B5-fixedk ]] && batch_cpuset || echo all)",
- "kernel": "$(uname -r)", "nproc": $(nproc), "git": "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)",
- "started": "$(date -Is)"}
-EOF
+write_meta "$variant" "$qps" "$rep" "$exp"
 
 log "$variant qps=$qps rep=$rep -> $OUT"
-start_memcached
-start_sched "$variant" "$OUT"
-start_batch "$variant" "$OUT"
-sleep "$SETTLE"
+setup_point "$variant"
 
 mpstat -P ALL 1 "$DURATION" >"$OUT/mpstat.txt" 2>&1 &
 mpstat_pid=$!
 run_memtier "$qps" "$OUT"
 wait "$mpstat_pid" 2>/dev/null || true
 
-stop_batch "$OUT"
-stop_sched
-stop_memcached
+teardown_point
 trap - EXIT
 
 python3 "$REPO/analysis/parse_runs.py" --one "$OUT"

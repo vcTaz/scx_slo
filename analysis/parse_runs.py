@@ -4,7 +4,11 @@
     python3 analysis/parse_runs.py --one RUN_DIR       # one run, one line
 
 A run folder (results/EXP/VARIANT/qpsN/repR/) holds meta.json, memtier.json,
-and, depending on the variant, batch.json, sched.csv and mpstat.txt.
+probe.csv, and, depending on the variant, batch.json, sched.csv, ctrl.csv and
+mpstat.txt.
+
+`slo_ok_pct` is the proposal's "fraction of time within the SLO": the share of
+100 ms probe ticks in the measured interval whose p99 is at most the SLO.
 """
 
 import argparse
@@ -18,6 +22,7 @@ from statistics import mean
 FIELDS = [
     "variant", "qps", "rep", "ops_s", "p50_us", "p90_us", "p99_us", "p999_us",
     "kbuild_objects", "ffmpeg_frames", "cpu_busy_pct", "sched_congested",
+    "slo_us", "slo_ok_pct", "probe_p99_med_us", "ctrl_mean_k", "ctrl_k_changes_min",
 ]
 
 
@@ -62,11 +67,52 @@ def congested(path):
     return int(rows[-1][6]) if rows and len(rows[-1]) > 6 else None
 
 
+def read_csv(path):
+    """Rows of a CSV with a header line, as dicts; [] if missing."""
+    if not path.exists():
+        return []
+    lines = [ln for ln in path.read_text().splitlines() if ln and not ln.startswith("#")]
+    return list(csv.DictReader(lines))
+
+
+def measured(rows, run):
+    """Rows logged after the measured interval started (.measure_start)."""
+    mark = run / ".measure_start"
+    if not mark.exists():
+        return rows
+    t0 = mark.stat().st_mtime
+    return [r for r in rows if float(r["unix_s"]) >= t0]
+
+
+def probe_stats(run, slo_us):
+    ticks = [r for r in measured(read_csv(run / "probe.csv"), run) if r.get("p99_us")]
+    if not ticks:
+        return None, None
+    p99s = sorted(float(r["p99_us"]) for r in ticks)
+    ok = None
+    if slo_us:
+        ok = round(100.0 * sum(p <= slo_us for p in p99s) / len(p99s), 1)
+    return ok, round(p99s[len(p99s) // 2], 1)
+
+
+def ctrl_stats(run):
+    rows = measured(read_csv(run / "ctrl.csv"), run)
+    if not rows:
+        return None, None
+    ks = [int(r["k"]) for r in rows]
+    changes = sum(a != b for a, b in zip(ks, ks[1:]))
+    span_min = (float(rows[-1]["unix_s"]) - float(rows[0]["unix_s"])) / 60.0
+    return round(mean(ks), 1), round(changes / span_min, 1) if span_min > 0 else None
+
+
 def parse_run(run):
     meta = json.loads((run / "meta.json").read_text())
     tot = totals(json.loads((run / "memtier.json").read_text()))
     pct = percentiles_us(tot)
     batch = json.loads((run / "batch.json").read_text()) if (run / "batch.json").exists() else {}
+    slo_us = meta.get("slo_us")
+    slo_ok, probe_med = probe_stats(run, slo_us)
+    mean_k, k_changes = ctrl_stats(run)
     return {
         "variant": meta["variant"],
         "qps": meta["qps"],
@@ -80,6 +126,11 @@ def parse_run(run):
         "ffmpeg_frames": batch.get("ffmpeg_frames"),
         "cpu_busy_pct": cpu_busy(run / "mpstat.txt"),
         "sched_congested": congested(run / "sched.csv"),
+        "slo_us": slo_us,
+        "slo_ok_pct": slo_ok,
+        "probe_p99_med_us": probe_med,
+        "ctrl_mean_k": mean_k,
+        "ctrl_k_changes_min": k_changes,
     }
 
 
@@ -96,7 +147,8 @@ def print_table(rows):
     for r in rows:
         groups[(r["qps"], r["variant"])].append(r)
     cols = ["qps", "variant", "reps", "ops_s", "p50_us", "p99_us", "p999_us",
-            "kbuild_objects", "ffmpeg_frames", "cpu_busy_pct", "sched_congested"]
+            "kbuild_objects", "ffmpeg_frames", "cpu_busy_pct", "sched_congested",
+            "slo_ok_pct", "ctrl_mean_k", "ctrl_k_changes_min"]
     table = []
     for (qps, variant), rs in sorted(groups.items()):
         row = {"qps": qps, "variant": variant, "reps": len(rs)}

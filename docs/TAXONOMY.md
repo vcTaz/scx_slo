@@ -21,7 +21,7 @@ Layered from signal to actuation. Each maps to one directory (see section 8).
 
 | ID | Component | Responsibility | Notes |
 | --- | --- | --- | --- |
-| `PROBE` | Latency probe | Separate BPF program tracing memcached request latency into a histogram map | No change to the scheduler's BPF. Open it before `init()`. Fallback: loadgen pushes client p99 over a socket |
+| `PROBE` | Latency probe | **Built as the socket variant:** `slo-probe` on the client sends fixed-rate GETs and pushes one latency histogram per 100 ms tick to scx_slo over UDP. A BPF tracer of memcached is not built | No change to the scheduler's BPF. Socket bound before `init()` |
 | `CTRL` | Controller | Pure Rust function: p99 samples + SLO + state → (k batch cores, batch `slice_ns`) | No I/O, unit-tested on synthetic traces |
 | `ACT` | Actuator | Applies `CTRL` output inside `dispatch_task()`: batch tasks only to CPUs in the allowed set, `slice_ns` from the controller | Never `RL_CPU_ANY` for batch tasks |
 | `SCHED` | Scheduler shell | User-space scheduler built from `scx_rlfifo` on `scx_rustland_core` | `partial: true`, `builtin_idle: false`, one pinned scx tag |
@@ -110,7 +110,7 @@ with more batch throughput than `B2-cgroup`.
 | `R-bpfgen` | `RustLandBuilder` rewrites `main.bpf.c` on build | Don't edit it; vendor the crate if BPF changes are needed |
 | `R-version` | `scx_rustland_core` 2.4.15 changed `init()` (`numa_local`), pins libbpf-rs 0.27.2 | Pin one scx tag and one crate version in `Cargo.lock` |
 | `R-testbed` | CloudLab reservation or kernel image delays (W1 is already 19 days late) | Build everything testbed-free first; snapshot the disk image once it works |
-| `R-probe` | Hard to trace memcached request latency in BPF | Fallback: loadgen reports client p99 over a socket |
+| `R-probe` | Hard to trace memcached request latency in BPF | Taken: the client-side socket probe (`crates/slo-probe`) |
 
 ## 8. Repository layout
 
@@ -119,7 +119,7 @@ scx_slo/
 ├── Cargo.toml            # workspace; pins scx_rustland_core and libbpf-rs
 ├── crates/
 │   ├── slo-ctrl/         # CTRL: pure controller + synthetic-trace tests (no BPF)
-│   └── slo-probe/        # PROBE: BPF latency histogram + libbpf-rs loader
+│   └── slo-probe/        # PROBE: client-side latency probe, UDP reports to scx_slo
 ├── scx_slo/              # SCHED + ACT + LOG: binary from scx_rlfifo
 ├── bench/                # HARNESS: run scripts, one per variant; configs/
 ├── analysis/             # ANALYSIS: parsers, metrics, plots

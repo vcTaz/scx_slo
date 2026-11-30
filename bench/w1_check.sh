@@ -7,6 +7,7 @@
 #   B1-eevdf    batch on EEVDF next to memcached       -> cost of co-location
 #   B4-partial  batch under scx_slo (partial mode)     -> class priority alone
 #   B5-fixedk   batch confined to BATCH_K CPUs          -> static split via sched_ext
+#   T-slo       batch under the SLO controller          -> the full system
 #
 # If B4's p99 is close to B0's, fair-over-ext priority already protects
 # memcached, and scx_slo's value has to come from SMT/cache interference and
@@ -21,7 +22,7 @@ peak=$(cat "$REPO/results/peak_qps.txt")
 qps=$(( peak * ${LOAD_PCT:-50} / 100 ))
 log "Peak $peak ops/s; running the W1 check at $qps ops/s."
 
-for v in B0-alone B1-eevdf B4-partial B5-fixedk; do
+for v in B0-alone B1-eevdf B4-partial B5-fixedk T-slo; do
     "$here/run.sh" "$v" "$qps" 1 w1
 done
 python3 "$REPO/analysis/parse_runs.py" "$REPO/results/w1"

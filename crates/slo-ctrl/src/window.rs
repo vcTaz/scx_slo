@@ -80,6 +80,15 @@ impl Histogram {
         self.total
     }
 
+    /// Non-empty buckets as `(bucket index, count)`.
+    pub fn nonzero(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.counts
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| c > 0)
+            .map(|(i, &c)| (i, c))
+    }
+
     /// Add another histogram's counts into this one.
     pub fn add(&mut self, other: &Histogram) {
         for (a, b) in self.counts.iter_mut().zip(&other.counts) {
